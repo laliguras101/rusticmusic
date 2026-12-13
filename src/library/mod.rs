@@ -1,5 +1,9 @@
 //! Music library: scanning, tags, caching and cover art.
 
+mod cover;
+
+pub use cover::{CoverEvent, spawn_cover_load};
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
