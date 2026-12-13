@@ -4,6 +4,7 @@ mod config;
 mod format;
 mod library;
 mod playlist;
+mod state;
 
 use std::path::Path;
 use std::sync::mpsc;
