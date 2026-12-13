@@ -31,10 +31,9 @@ impl PlaylistStore {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("reading {}", path.display()))?;
-        Ok(serde_json::from_str(&text)
-            .with_context(|| format!("parsing {}", path.display()))?)
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -60,7 +59,7 @@ impl PlaylistStore {
             Some(existing) => *existing = playlist,
             None => self.playlists.push(playlist),
         }
-        self.playlists.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        self.playlists.sort_by_key(|p| p.name.to_lowercase());
     }
 
     pub fn remove(&mut self, name: &str) {
@@ -73,8 +72,8 @@ impl PlaylistStore {
 /// Relative entries are resolved against the playlist's directory, which is
 /// how most players (and `mpv --playlist`) interpret them.
 pub fn load_m3u(path: &Path) -> Result<Vec<PathBuf>> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("reading {}", path.display()))?;
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let base = path.parent().unwrap_or_else(|| Path::new("."));
     let mut tracks = Vec::new();
     for line in text.lines() {
