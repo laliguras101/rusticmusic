@@ -1,5 +1,6 @@
 //! Music library: scanning, tags, caching and cover art.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, UNIX_EPOCH};
@@ -9,6 +10,7 @@ use lofty::prelude::*;
 use lofty::tag::ItemKey;
 use serde::{Deserialize, Serialize};
 
+const CACHE_VERSION: u32 = 1;
 const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "flac", "ogg", "oga", "m4a", "m4b", "mp4", "aac", "wav", "wave",
 ];
@@ -186,6 +188,42 @@ impl Library {
         self.tracks = tracks;
         self.sort();
     }
+
+    /// Loads the JSON cache; a corrupt cache is treated as empty rather than
+    /// preventing the player from starting.
+    pub fn load_cache(path: &Path) -> Vec<Track> {
+        #[derive(Deserialize)]
+        struct Cache {
+            version: u32,
+            tracks: Vec<Track>,
+        }
+
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        match serde_json::from_str::<Cache>(&text) {
+            Ok(cache) if cache.version == CACHE_VERSION => cache.tracks,
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn save_cache(&self, path: &Path) -> Result<()> {
+        #[derive(Serialize)]
+        struct Cache<'a> {
+            version: u32,
+            tracks: &'a [Track],
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let cache = Cache {
+            version: CACHE_VERSION,
+            tracks: &self.tracks,
+        };
+        let text = serde_json::to_string(&cache)?;
+        std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -199,10 +237,12 @@ pub enum ScanEvent {
 ///
 /// Cached tracks whose size and mtime still match are reused without opening
 /// the file, which makes a rescan of an unchanged library cheap.
-pub fn spawn_scan(dirs: Vec<PathBuf>, _cached: Vec<Track>, tx: Sender<ScanEvent>) {
+pub fn spawn_scan(dirs: Vec<PathBuf>, cached: Vec<Track>, tx: Sender<ScanEvent>) {
     std::thread::Builder::new()
         .name("scanner".into())
         .spawn(move || {
+            let cache: HashMap<PathBuf, Track> =
+                cached.into_iter().map(|t| (t.path.clone(), t)).collect();
             let mut tracks = Vec::new();
             let mut errors = 0usize;
             let mut seen = 0usize;
@@ -237,6 +277,25 @@ pub fn spawn_scan(dirs: Vec<PathBuf>, _cached: Vec<Track>, tx: Sender<ScanEvent>
                     }
 
                     let path = entry.path();
+                    match std::fs::metadata(path) {
+                        Ok(meta) => {
+                            let mtime = meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                .map_or(0, |d| d.as_secs());
+                            let size = meta.len();
+                            if let Some(hit) = cache.get(path)
+                                && hit.mtime == mtime
+                                && hit.size == size
+                            {
+                                tracks.push(hit.clone());
+                                continue;
+                            }
+                        }
+                        Err(_) => errors += 1,
+                    }
+
                     match Track::from_path(path) {
                         Ok(track) => tracks.push(track),
                         Err(_) => errors += 1,
