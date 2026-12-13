@@ -2,6 +2,7 @@ mod audio;
 mod cli;
 mod config;
 mod format;
+mod library;
 mod playlist;
 
 use std::path::Path;
