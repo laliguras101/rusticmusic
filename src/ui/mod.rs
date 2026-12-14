@@ -10,7 +10,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState};
 
 pub fn render(frame: &mut Frame, app: &mut App) {
     let theme = Theme::for_name(app.config.theme);
@@ -162,17 +162,21 @@ fn render_main(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(area);
     render_tabs(frame, rows[0], app, theme);
 
-    let block = theme.block("library");
+    let title = match (app.tab, &app.playlist_open) {
+        (crate::app::Tab::Library, _) => "library".to_string(),
+        (crate::app::Tab::Queue, _) => "queue".to_string(),
+        (crate::app::Tab::Playlists, Some(name)) => format!("playlist · {name}"),
+        (crate::app::Tab::Playlists, None) => "playlists".to_string(),
+    };
+    let block = theme.block(&title);
     let inner = block.inner(rows[1]);
     frame.render_widget(block, rows[1]);
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            format!("{} tracks loaded", app.library.len()),
-            theme.dimmed(),
-        )))
-        .alignment(Alignment::Center),
-        inner,
-    );
+
+    match app.tab {
+        crate::app::Tab::Library => render_library(frame, inner, app, theme),
+        crate::app::Tab::Queue => render_queue(frame, inner, app, theme),
+        crate::app::Tab::Playlists => render_playlists(frame, inner, app, theme),
+    }
 }
 
 fn render_tabs(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
@@ -225,6 +229,308 @@ fn render_tabs(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     } else {
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
+}
+
+fn render_library(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    if app.library_view.is_empty() {
+        if app.scanning {
+            empty_state(
+                frame,
+                area,
+                "scanning your library…",
+                "the player is reading tags in the background",
+                theme,
+            );
+        } else if !app.filter.is_empty() {
+            empty_state(
+                frame,
+                area,
+                "no matches",
+                "press esc to clear the filter",
+                theme,
+            );
+        } else {
+            empty_state(
+                frame,
+                area,
+                "no tracks found",
+                "add folders to music_dirs in config.toml",
+                theme,
+            );
+        }
+        return;
+    }
+
+    let wide = area.width >= 92;
+    let mut widths = vec![
+        Constraint::Length(2),
+        Constraint::Length(4),
+        Constraint::Fill(3),
+        Constraint::Fill(2),
+    ];
+    if wide {
+        widths.insert(4, Constraint::Fill(2));
+    }
+    widths.push(Constraint::Length(6));
+
+    let mut rows = Vec::with_capacity(app.library_view.len());
+    for (row_index, &library_index) in app.library_view.iter().enumerate() {
+        let track = &app.library.tracks()[library_index];
+        let playing = app
+            .current
+            .as_ref()
+            .is_some_and(|current| current.id == track.id);
+        let mut cells = vec![
+            marker_cell(playing, theme),
+            Cell::from(Line::styled(
+                format!("{:>2}", row_index + 1),
+                theme.dimmed(),
+            )),
+            Cell::from(Line::styled(track.title.clone(), theme.text())),
+            Cell::from(Line::styled(track.artist.clone(), theme.dimmed())),
+        ];
+        if wide {
+            cells.push(Cell::from(Line::styled(
+                track.album.clone(),
+                theme.dimmed(),
+            )));
+        }
+        cells.push(Cell::from(
+            Line::from(Span::styled(
+                format::duration(track.duration),
+                theme.dimmed(),
+            ))
+            .alignment(Alignment::Right),
+        ));
+        rows.push(Row::new(cells));
+    }
+
+    let mut header = vec![
+        Cell::from(""),
+        Cell::from("#"),
+        Cell::from("Title"),
+        Cell::from("Artist"),
+    ];
+    if wide {
+        header.push(Cell::from("Album"));
+    }
+    header.push(Cell::from(Line::from("Time").alignment(Alignment::Right)));
+
+    let selected = app.selected_library.min(app.library_view.len() - 1);
+    render_table(frame, area, rows, header, widths, selected, theme);
+}
+
+fn render_queue(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    if app.queue.is_empty() {
+        empty_state(
+            frame,
+            area,
+            "the queue is empty",
+            "select a track and press a to queue it",
+            theme,
+        );
+        return;
+    }
+
+    let widths = vec![
+        Constraint::Length(2),
+        Constraint::Fill(3),
+        Constraint::Fill(2),
+        Constraint::Length(2),
+        Constraint::Length(6),
+    ];
+
+    let rows: Vec<Row> = app
+        .queue
+        .iter()
+        .enumerate()
+        .map(|(index, track)| {
+            let playing = app.queue_index == Some(index);
+            Row::new(vec![
+                marker_cell(playing, theme),
+                Cell::from(Line::styled(track.title.clone(), theme.text())),
+                Cell::from(Line::styled(track.artist.clone(), theme.dimmed())),
+                Cell::from(Line::styled(
+                    track.track_no.map(|no| no.to_string()).unwrap_or_default(),
+                    theme.dimmed(),
+                )),
+                Cell::from(Line::from(Span::styled(
+                    format::duration(track.duration),
+                    theme.dimmed(),
+                ))),
+            ])
+        })
+        .collect();
+
+    let header = vec![
+        Cell::from(""),
+        Cell::from("Track"),
+        Cell::from("Artist"),
+        Cell::from("#"),
+        Cell::from("Time"),
+    ];
+    let selected = app.selected_queue.min(app.queue.len() - 1);
+    render_table(frame, area, rows, header, widths, selected, theme);
+}
+
+fn render_playlists(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    if app.playlist_open.is_some() {
+        render_playlist_tracks(frame, area, app, theme);
+        return;
+    }
+
+    if app.playlists.playlists.is_empty() {
+        empty_state(
+            frame,
+            area,
+            "no playlists yet",
+            "press N to create one from the current queue",
+            theme,
+        );
+        return;
+    }
+
+    let widths = vec![
+        Constraint::Length(2),
+        Constraint::Fill(4),
+        Constraint::Length(8),
+        Constraint::Length(8),
+    ];
+    let mut rows = Vec::new();
+    for playlist in &app.playlists.playlists {
+        let total: u64 = playlist
+            .paths
+            .iter()
+            .filter_map(|path| app.library.find(path))
+            .map(|track| track.duration.as_secs())
+            .sum();
+        rows.push(Row::new(vec![
+            Cell::from(""),
+            Cell::from(Line::styled(playlist.name.clone(), theme.text())),
+            Cell::from(Line::from(Span::styled(
+                playlist.paths.len().to_string(),
+                theme.dimmed(),
+            ))),
+            Cell::from(Line::from(Span::styled(
+                format::duration(std::time::Duration::from_secs(total)),
+                theme.dimmed(),
+            ))),
+        ]));
+    }
+    let header = vec![
+        Cell::from(""),
+        Cell::from("Playlist"),
+        Cell::from("Tracks"),
+        Cell::from("Time"),
+    ];
+    let selected = app.selected_playlist.min(app.playlists.playlists.len() - 1);
+    render_table(frame, area, rows, header, widths, selected, theme);
+}
+
+fn render_playlist_tracks(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    if app.playlist_tracks.is_empty() {
+        empty_state(
+            frame,
+            area,
+            "this playlist has no playable tracks",
+            "missing files are skipped · press esc to go back",
+            theme,
+        );
+        return;
+    }
+
+    let widths = vec![
+        Constraint::Length(2),
+        Constraint::Length(3),
+        Constraint::Fill(3),
+        Constraint::Fill(2),
+        Constraint::Length(6),
+    ];
+    let rows: Vec<Row> = app
+        .playlist_tracks
+        .iter()
+        .enumerate()
+        .map(|(index, (_, track))| {
+            let playing = app
+                .current
+                .as_ref()
+                .is_some_and(|current| current.path == track.path);
+            Row::new(vec![
+                marker_cell(playing, theme),
+                Cell::from(Line::styled(
+                    track
+                        .track_no
+                        .map(|no| no.to_string())
+                        .unwrap_or_else(|| format!("{}", index + 1)),
+                    theme.dimmed(),
+                )),
+                Cell::from(Line::styled(track.title.clone(), theme.text())),
+                Cell::from(Line::styled(track.artist.clone(), theme.dimmed())),
+                Cell::from(Line::from(Span::styled(
+                    format::duration(track.duration),
+                    theme.dimmed(),
+                ))),
+            ])
+        })
+        .collect();
+    let header = vec![
+        Cell::from(""),
+        Cell::from("#"),
+        Cell::from("Title"),
+        Cell::from("Artist"),
+        Cell::from("Time"),
+    ];
+    let selected = app
+        .selected_playlist_track
+        .min(app.playlist_tracks.len() - 1);
+    render_table(frame, area, rows, header, widths, selected, theme);
+}
+
+fn marker_cell(playing: bool, theme: &Theme) -> Cell<'static> {
+    if playing {
+        Cell::from(Line::styled("▶", theme.accent()))
+    } else {
+        Cell::from("")
+    }
+}
+
+fn render_table(
+    frame: &mut Frame,
+    area: Rect,
+    rows: Vec<Row<'static>>,
+    header: Vec<Cell<'static>>,
+    widths: Vec<Constraint>,
+    selected: usize,
+    theme: &Theme,
+) {
+    let header = Row::new(header)
+        .style(
+            Style::new()
+                .fg(theme.accent_alt)
+                .add_modifier(Modifier::BOLD),
+        )
+        .bottom_margin(0);
+    let table = Table::new(rows, widths)
+        .header(header)
+        .row_highlight_style(theme.selection())
+        .highlight_symbol(Line::from(Span::styled("▌", theme.accent())))
+        .column_spacing(1);
+    let mut state = TableState::default().with_selected(Some(selected));
+    frame.render_stateful_widget(table, area, &mut state);
+}
+
+fn empty_state(frame: &mut Frame, area: Rect, headline: &str, hint: &str, theme: &Theme) {
+    let rows = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(2),
+        Constraint::Fill(1),
+    ])
+    .split(area);
+    let lines = vec![
+        Line::styled(headline.to_string(), theme.accent()),
+        Line::styled(hint.to_string(), theme.dimmed()),
+    ];
+    frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), rows[1]);
 }
 
 // ---------------------------------------------------------------- footer
