@@ -57,11 +57,7 @@ fn run_tui(cli: &cli::Cli) -> anyhow::Result<()> {
                 CrosstermEvent::Key(key)
                     if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
                 {
-                    // The key map lands with the input commit; q is enough to
-                    // leave the loop until then.
-                    if key.code == crossterm::event::KeyCode::Char('q') {
-                        app.should_quit = true;
-                    }
+                    app.on_key(key);
                 }
                 _ => {}
             }

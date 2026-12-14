@@ -852,6 +852,137 @@ impl App {
         let _ = self.playlists.save(&self.paths.playlists_file());
     }
 
+    // --------------------------------------------------------------- input
+
+    pub fn on_key(&mut self, key: KeyEvent) {
+        if self.help_open {
+            if matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')
+            ) {
+                self.help_open = false;
+            }
+            return;
+        }
+
+        if self.input.is_some() {
+            self.on_prompt_key(key);
+            return;
+        }
+
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.should_quit = true;
+            return;
+        }
+
+        match key.code {
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Esc => {
+                if self.screen == Screen::NowPlaying {
+                    self.screen = Screen::Main;
+                } else if self.playlist_open.is_some() {
+                    self.close_playlist();
+                } else if !self.filter.is_empty() {
+                    self.filter.clear();
+                    self.refresh_view();
+                }
+            }
+            KeyCode::Tab => self.tab = self.tab.next(),
+            KeyCode::BackTab => self.tab = self.tab.previous(),
+            KeyCode::Char(' ') => self.toggle_play(),
+            KeyCode::Char('v') => {
+                self.screen = if self.screen == Screen::Main {
+                    Screen::NowPlaying
+                } else {
+                    Screen::Main
+                };
+            }
+            KeyCode::Char('?') => self.help_open = true,
+            KeyCode::Char('s') => self.toggle_shuffle(),
+            KeyCode::Char('r') => self.cycle_repeat(),
+            KeyCode::Char('+') | KeyCode::Char('=') => self.volume_by(self.config.volume_step),
+            KeyCode::Char('-') | KeyCode::Char('_') => self.volume_by(-self.config.volume_step),
+            KeyCode::Char('n') => self.next_track(),
+            KeyCode::Char('p') => self.previous_track(),
+            KeyCode::Left => self.seek_by(-5.0),
+            KeyCode::Right => self.seek_by(5.0),
+            KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
+            KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
+            KeyCode::PageDown => self.move_selection(10),
+            KeyCode::PageUp => self.move_selection(-10),
+            KeyCode::Home | KeyCode::Char('g') => self.select_edge(false),
+            KeyCode::End | KeyCode::Char('G') => self.select_edge(true),
+            KeyCode::Enter => self.activate(),
+            KeyCode::Char('/') => self.open_prompt(InputKind::Search, self.filter.clone()),
+            KeyCode::Char('a') => self.enqueue_selected(),
+            KeyCode::Char('A') => self.enqueue_all_visible(),
+            KeyCode::Char('d') => self.delete_selected(),
+            KeyCode::Char('N') => self.open_prompt(InputKind::NewPlaylist, String::new()),
+            KeyCode::Char('P') => self.add_to_playlist(),
+            KeyCode::Char('i') => self.open_prompt(InputKind::Import, String::new()),
+            KeyCode::Char('e') => self.export_playlist(),
+            _ => {}
+        }
+    }
+
+    fn open_prompt(&mut self, kind: InputKind, text: String) {
+        self.input = Some(Input { kind, text });
+    }
+
+    fn on_prompt_key(&mut self, key: KeyEvent) {
+        let Some(kind) = self.input.as_ref().map(|input| input.kind) else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.input = None;
+                if kind == InputKind::Search {
+                    self.filter.clear();
+                    self.refresh_view();
+                }
+            }
+            KeyCode::Enter => {
+                let text = self
+                    .input
+                    .take()
+                    .map(|input| input.text)
+                    .unwrap_or_default();
+                match kind {
+                    InputKind::NewPlaylist => self.create_playlist_from_queue(text),
+                    InputKind::Import => self.import_playlist(text),
+                    InputKind::Search => {}
+                }
+            }
+            KeyCode::Backspace => {
+                let mut text = self
+                    .input
+                    .take()
+                    .map(|input| input.text)
+                    .unwrap_or_default();
+                text.pop();
+                self.set_prompt(kind, text);
+            }
+            KeyCode::Char(c) if !c.is_control() => {
+                let mut text = self
+                    .input
+                    .take()
+                    .map(|input| input.text)
+                    .unwrap_or_default();
+                text.push(c);
+                self.set_prompt(kind, text);
+            }
+            _ => {}
+        }
+    }
+
+    fn set_prompt(&mut self, kind: InputKind, text: String) {
+        if kind == InputKind::Search {
+            self.filter = text.clone();
+            self.refresh_view();
+        }
+        self.input = Some(Input { kind, text });
+    }
+
     // ------------------------------------------------------------ lifecycle
 
     pub fn set_message(&mut self, message: impl Into<String>) {
