@@ -531,6 +531,327 @@ impl App {
         ));
     }
 
+    // ------------------------------------------------------------- actions
+
+    fn list_len(&self) -> usize {
+        match self.tab {
+            Tab::Library => self.library_view.len(),
+            Tab::Queue => self.queue.len(),
+            Tab::Playlists => {
+                if self.playlist_open.is_some() {
+                    self.playlist_tracks.len()
+                } else {
+                    self.playlists.playlists.len()
+                }
+            }
+        }
+    }
+
+    pub fn selected(&self) -> usize {
+        match self.tab {
+            Tab::Library => self.selected_library,
+            Tab::Queue => self.selected_queue,
+            Tab::Playlists => {
+                if self.playlist_open.is_some() {
+                    self.selected_playlist_track
+                } else {
+                    self.selected_playlist
+                }
+            }
+        }
+    }
+
+    fn set_selected(&mut self, value: usize) {
+        let max = self.list_len().saturating_sub(1);
+        let value = value.min(max);
+        match self.tab {
+            Tab::Library => self.selected_library = value,
+            Tab::Queue => self.selected_queue = value,
+            Tab::Playlists => {
+                if self.playlist_open.is_some() {
+                    self.selected_playlist_track = value;
+                } else {
+                    self.selected_playlist = value;
+                }
+            }
+        }
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        let len = self.list_len();
+        if len == 0 {
+            return;
+        }
+        let current = self.selected() as isize;
+        let next = (current + delta).clamp(0, len as isize - 1);
+        self.set_selected(next as usize);
+    }
+
+    fn select_edge(&mut self, end: bool) {
+        let len = self.list_len();
+        if len == 0 {
+            return;
+        }
+        self.set_selected(if end { len - 1 } else { 0 });
+    }
+
+    fn activate(&mut self) {
+        match self.tab {
+            Tab::Library => self.play_selected_library(),
+            Tab::Queue => {
+                if !self.queue.is_empty() {
+                    self.play_queue_index(self.selected_queue.min(self.queue.len() - 1));
+                }
+            }
+            Tab::Playlists => {
+                if self.playlist_open.is_some() {
+                    self.play_selected_playlist_track();
+                } else {
+                    self.open_selected_playlist();
+                }
+            }
+        }
+    }
+
+    fn open_selected_playlist(&mut self) {
+        let Some(playlist) = self.playlists.playlists.get(self.selected_playlist) else {
+            return;
+        };
+        let name = playlist.name.clone();
+        self.playlist_tracks = self.resolve_playlist(&name);
+        self.playlist_open = Some(name);
+        self.selected_playlist_track = 0;
+    }
+
+    fn close_playlist(&mut self) {
+        self.playlist_open = None;
+        self.playlist_tracks.clear();
+    }
+
+    fn enqueue_selected(&mut self) {
+        let Some(track) = self.selected_track_for_actions() else {
+            self.set_message("nothing selected");
+            return;
+        };
+        let title = track.title.clone();
+        self.queue.push(track);
+        self.set_message(format!("queued {title}"));
+    }
+
+    fn enqueue_all_visible(&mut self) {
+        let tracks: Vec<Track> = match self.tab {
+            Tab::Library => self
+                .library_view
+                .iter()
+                .map(|&index| self.library.tracks()[index].clone())
+                .collect(),
+            Tab::Queue => return,
+            Tab::Playlists => {
+                if self.playlist_open.is_some() {
+                    self.playlist_tracks
+                        .iter()
+                        .map(|(_, track)| track.clone())
+                        .collect()
+                } else {
+                    self.set_message("open a playlist first");
+                    return;
+                }
+            }
+        };
+        let count = tracks.len();
+        self.queue.extend(tracks);
+        self.set_message(format!("queued {count} tracks"));
+    }
+
+    fn selected_track_for_actions(&self) -> Option<Track> {
+        match self.tab {
+            Tab::Library => self
+                .library_view
+                .get(self.selected_library)
+                .map(|&index| self.library.tracks()[index].clone()),
+            Tab::Queue => self.queue.get(self.selected_queue).cloned(),
+            Tab::Playlists => {
+                if self.playlist_open.is_some() {
+                    self.playlist_tracks
+                        .get(self.selected_playlist_track)
+                        .map(|(_, track)| track.clone())
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn delete_selected(&mut self) {
+        match self.tab {
+            Tab::Library => {
+                self.set_message("the library is read-only · press / to filter it");
+            }
+            Tab::Queue => {
+                if self.selected_queue >= self.queue.len() {
+                    return;
+                }
+                let removed = self.queue.remove(self.selected_queue);
+                if let Some(current) = self.queue_index {
+                    if self.selected_queue < current && current > 0 {
+                        self.queue_index = Some(current - 1);
+                    } else if self.selected_queue == current {
+                        self.queue_index = Some(current).filter(|i| *i < self.queue.len());
+                    }
+                }
+                if self.selected_queue >= self.queue.len() {
+                    self.selected_queue = self.queue.len().saturating_sub(1);
+                }
+                self.set_message(format!("removed {} from queue", removed.title));
+            }
+            Tab::Playlists => {
+                if self.playlist_open.is_some() {
+                    self.remove_playlist_track();
+                } else {
+                    self.delete_playlist();
+                }
+            }
+        }
+    }
+
+    fn remove_playlist_track(&mut self) {
+        let Some((path_index, track)) = self
+            .playlist_tracks
+            .get(self.selected_playlist_track)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(name) = self.playlist_open.clone() else {
+            return;
+        };
+        if let Some(playlist) = self.playlists.get_mut(&name)
+            && path_index < playlist.paths.len()
+        {
+            playlist.paths.remove(path_index);
+        }
+        self.save_playlists();
+        self.refresh_view();
+        self.set_message(format!("removed {} from {name}", track.title));
+    }
+
+    fn delete_playlist(&mut self) {
+        let Some(playlist) = self.playlists.playlists.get(self.selected_playlist) else {
+            return;
+        };
+        let name = playlist.name.clone();
+        self.playlists.remove(&name);
+        self.save_playlists();
+        if self.selected_playlist >= self.playlists.playlists.len() {
+            self.selected_playlist = self.playlists.playlists.len().saturating_sub(1);
+        }
+        self.set_message(format!("deleted playlist {name}"));
+    }
+
+    fn add_to_playlist(&mut self) {
+        let Some(track) = self.selected_track_for_actions() else {
+            self.set_message("nothing selected · open a playlist or pick a track");
+            return;
+        };
+        let target = self.playlist_open.clone().or_else(|| {
+            self.playlists
+                .playlists
+                .get(self.selected_playlist)
+                .map(|p| p.name.clone())
+        });
+        let Some(name) = target else {
+            self.set_message("no playlist selected (press N to create one)");
+            return;
+        };
+        if let Some(playlist) = self.playlists.get_mut(&name) {
+            playlist.paths.push(track.path.clone());
+        }
+        self.save_playlists();
+        self.refresh_view();
+        self.set_message(format!("added {} to {name}", track.title));
+    }
+
+    fn create_playlist_from_queue(&mut self, name: String) {
+        let name = name.trim();
+        let name = if name.is_empty() {
+            format!("Playlist {}", self.playlists.playlists.len() + 1)
+        } else {
+            name.to_string()
+        };
+        let mut playlist = Playlist::new(name.clone());
+        playlist.paths = self.queue.iter().map(|track| track.path.clone()).collect();
+        self.playlists.upsert(playlist);
+        self.save_playlists();
+        self.selected_playlist = self
+            .playlists
+            .playlists
+            .iter()
+            .position(|playlist| playlist.name == name)
+            .unwrap_or(0);
+        self.tab = Tab::Playlists;
+        let count = self.queue.len();
+        self.set_message(format!("created {name} with {count} tracks"));
+    }
+
+    fn import_playlist(&mut self, raw_path: String) {
+        let path = crate::config::expand_path(raw_path.trim());
+        match playlist::load_m3u(&path) {
+            Ok(paths) if paths.is_empty() => {
+                self.set_message(format!("{} has no tracks", path.display()));
+            }
+            Ok(paths) => {
+                let name = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Imported".into());
+                let count = paths.len();
+                self.playlists.upsert(Playlist {
+                    name: name.clone(),
+                    paths,
+                });
+                self.save_playlists();
+                self.selected_playlist = self
+                    .playlists
+                    .playlists
+                    .iter()
+                    .position(|playlist| playlist.name == name)
+                    .unwrap_or(0);
+                self.tab = Tab::Playlists;
+                self.set_message(format!("imported {name} ({count} tracks)"));
+            }
+            Err(error) => self.set_message(format!("import failed: {error}")),
+        }
+    }
+
+    fn export_playlist(&mut self) {
+        let name = self.playlist_open.clone().or_else(|| {
+            self.playlists
+                .playlists
+                .get(self.selected_playlist)
+                .map(|p| p.name.clone())
+        });
+        let Some(name) = name else {
+            self.set_message("no playlist selected");
+            return;
+        };
+        let Some(playlist) = self.playlists.get(&name) else {
+            return;
+        };
+        let slug: String = name
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { '_' })
+            .collect();
+        let path = self.paths.playlist_dir().join(format!("{slug}.m3u8"));
+        match playlist::save_m3u(&path, playlist) {
+            Ok(()) => self.set_message(format!("exported to {}", path.display())),
+            Err(error) => self.set_message(format!("export failed: {error}")),
+        }
+    }
+
+    fn save_playlists(&self) {
+        let _ = self.playlists.save(&self.paths.playlists_file());
+    }
+
     // ------------------------------------------------------------ lifecycle
 
     pub fn set_message(&mut self, message: impl Into<String>) {
