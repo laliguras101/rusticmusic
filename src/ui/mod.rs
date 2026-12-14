@@ -1,8 +1,10 @@
 //! Rendering. Everything here is drawn from `App` state each frame.
 
+pub mod now_playing;
 mod theme;
+mod visualizer;
 
-use crate::app::{App, InputKind};
+use crate::app::{App, InputKind, Screen};
 use crate::audio::PlayState;
 use crate::format;
 use crate::ui::theme::Theme;
@@ -23,7 +25,10 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     .split(area);
 
     render_header(frame, chunks[0], app, &theme);
-    render_main(frame, chunks[1], app, &theme);
+    match app.screen {
+        Screen::Main => render_main(frame, chunks[1], app, &theme),
+        Screen::NowPlaying => now_playing::render(frame, chunks[1], app, &theme),
+    }
     render_footer(frame, chunks[2], app, &theme);
 }
 
