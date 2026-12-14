@@ -1,0 +1,587 @@
+//! Application state and input handling.
+//!
+//! Only the UI thread mutates `App`. Background threads (audio, scanner,
+//! cover extraction) communicate through channels that `App::tick` drains.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use rand::Rng;
+use ratatui_image::picker::Picker;
+use ratatui_image::protocol::StatefulProtocol;
+use ringbuf::HeapCons;
+use ringbuf::traits::Consumer;
+
+use crate::audio::{self, Audio, PlayState, Spectrum};
+use crate::config::{Config, Paths};
+use crate::format;
+use crate::library::{self, CoverEvent, Library, ScanEvent, Track, spawn_cover_load};
+use crate::playlist::{self, Playlist, PlaylistStore};
+use crate::state::{RepeatMode, SessionState};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Library,
+    Queue,
+    Playlists,
+}
+
+impl Tab {
+    fn next(self) -> Self {
+        match self {
+            Tab::Library => Tab::Queue,
+            Tab::Queue => Tab::Playlists,
+            Tab::Playlists => Tab::Library,
+        }
+    }
+
+    fn previous(self) -> Self {
+        match self {
+            Tab::Library => Tab::Playlists,
+            Tab::Queue => Tab::Library,
+            Tab::Playlists => Tab::Queue,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Main,
+    NowPlaying,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputKind {
+    Search,
+    NewPlaylist,
+    Import,
+}
+
+#[derive(Debug, Clone)]
+pub struct Input {
+    pub kind: InputKind,
+    pub text: String,
+}
+
+pub struct App {
+    // Persistence.
+    pub paths: Paths,
+    pub config: Config,
+    pub music_dirs: Vec<PathBuf>,
+
+    // Screens.
+    pub should_quit: bool,
+    pub tab: Tab,
+    pub screen: Screen,
+    pub help_open: bool,
+    pub input: Option<Input>,
+    pub entry_frame: u64,
+
+    // Library and views.
+    pub library: Library,
+    pub library_view: Vec<usize>,
+    pub filter: String,
+    pub selected_library: usize,
+    pub scanning: bool,
+    pub scan_progress: Option<(usize, usize)>,
+
+    // Queue and playback.
+    pub queue: Vec<Track>,
+    pub queue_index: Option<usize>,
+    pub selected_queue: usize,
+    pub current: Option<Track>,
+    pub pending_start: Option<Duration>,
+    pub shuffle: bool,
+    pub repeat: RepeatMode,
+    pub selected_playlist: usize,
+    pub playlist_open: Option<String>,
+    pub playlist_tracks: Vec<(usize, Track)>,
+    pub selected_playlist_track: usize,
+
+    pub playlists: PlaylistStore,
+
+    // Audio and visualization.
+    pub audio: Audio,
+    pub status: Arc<audio::Status>,
+    pub spectrum: Spectrum,
+    tap: Option<HeapCons<f32>>,
+    tap_rate: u32,
+    tap_channels: usize,
+    samples: std::collections::VecDeque<f32>,
+    pub cover: Option<StatefulProtocol>,
+    pub cover_track: Option<u64>,
+    pub picker: Picker,
+
+    // Messages.
+    pub message: Option<(String, Instant)>,
+    last_save: Instant,
+
+    // Event channels.
+    audio_events: Receiver<audio::Event>,
+    scan_events: Receiver<ScanEvent>,
+    cover_events: Receiver<CoverEvent>,
+    cover_tx: Sender<CoverEvent>,
+}
+
+impl App {
+    pub fn new(paths: Paths, config: Config, music_dirs: Vec<PathBuf>, picker: Picker) -> Self {
+        let cached = Library::load_cache(&paths.library_file());
+        let library = Library::new(cached.clone());
+        let session = SessionState::load(&paths.state_file()).unwrap_or_default();
+        let playlists = PlaylistStore::load(&paths.playlists_file()).unwrap_or_default();
+
+        let (audio_tx, audio_events) = mpsc::channel();
+        let audio = Audio::spawn(audio_tx, session.volume);
+        let status = audio.status().clone();
+
+        let (scan_tx, scan_events) = mpsc::channel();
+        let scanning = !music_dirs.is_empty();
+        if scanning {
+            library::spawn_scan(music_dirs.clone(), cached, scan_tx);
+        }
+
+        let (cover_tx, cover_events) = mpsc::channel();
+
+        let mut app = Self {
+            paths,
+            config: config.clone(),
+            music_dirs,
+            should_quit: false,
+            tab: Tab::Library,
+            screen: Screen::Main,
+            help_open: false,
+            input: None,
+            entry_frame: 0,
+            library_view: (0..library.len()).collect(),
+            library,
+            filter: String::new(),
+            selected_library: 0,
+            scanning,
+            scan_progress: None,
+            queue: Vec::new(),
+            queue_index: None,
+            selected_queue: 0,
+            current: None,
+            pending_start: None,
+            shuffle: session.shuffle,
+            repeat: session.repeat,
+            selected_playlist: 0,
+            playlist_open: None,
+            playlist_tracks: Vec::new(),
+            selected_playlist_track: 0,
+            playlists,
+            audio,
+            status,
+            spectrum: Spectrum::new(config.visualizer_bars.clamp(8, 160)),
+            tap: None,
+            tap_rate: 44_100,
+            tap_channels: 2,
+            samples: std::collections::VecDeque::new(),
+            cover: None,
+            cover_track: None,
+            picker,
+            message: None,
+            last_save: Instant::now(),
+            audio_events,
+            scan_events,
+            cover_events,
+            cover_tx,
+        };
+
+        app.restore_session(session);
+        app.refresh_view();
+        app
+    }
+
+    fn restore_session(&mut self, session: SessionState) {
+        if !self.config.resume {
+            return;
+        }
+        self.queue = session
+            .queue
+            .iter()
+            .filter_map(|path| self.library.find(path).cloned())
+            .collect();
+
+        if let Some(path) = &session.current {
+            self.current = self.library.find(path).cloned();
+            if self.current.is_some() {
+                self.pending_start = Some(Duration::from_millis(session.position_ms));
+            }
+        }
+
+        self.queue_index = self.current.as_ref().and_then(|current| {
+            self.queue
+                .iter()
+                .position(|track| track.path == current.path)
+        });
+        self.selected_queue = self.queue_index.unwrap_or(0);
+    }
+
+    fn restore_queue_after_scan(&mut self) {
+        // First launch has no cached library, so the session queue may only
+        // become resolvable now. Never overwrite a queue the user started
+        // building while the scan was running.
+        if self.queue.is_empty() && self.queue_index.is_none() && self.current.is_none() {
+            let session = SessionState::load(&self.paths.state_file()).unwrap_or_default();
+            self.restore_session(session);
+        }
+    }
+
+    pub fn refresh_view(&mut self) {
+        self.library_view = self.library.filtered(&self.filter);
+        if self.selected_library >= self.library_view.len() {
+            self.selected_library = self.library_view.len().saturating_sub(1);
+        }
+        if let Some(name) = self.playlist_open.clone() {
+            self.playlist_tracks = self.resolve_playlist(&name);
+            if self.selected_playlist_track >= self.playlist_tracks.len() {
+                self.selected_playlist_track = self.playlist_tracks.len().saturating_sub(1);
+            }
+        }
+    }
+
+    fn resolve_playlist(&self, name: &str) -> Vec<(usize, Track)> {
+        let Some(playlist) = self.playlists.get(name) else {
+            return Vec::new();
+        };
+        playlist
+            .paths
+            .iter()
+            .enumerate()
+            .filter_map(|(index, path)| self.library.find(path).map(|track| (index, track.clone())))
+            .collect()
+    }
+
+    // ---------------------------------------------------------------- tick
+
+    pub fn tick(&mut self) {
+        self.drain_audio();
+        self.drain_scans();
+        self.drain_covers();
+
+        // Pull whatever the audio thread tapped since the last frame.
+        if let Some(tap) = self.tap.as_mut() {
+            let mut chunk = [0.0f32; 4096];
+            loop {
+                let read = tap.pop_slice(&mut chunk);
+                if read == 0 {
+                    break;
+                }
+                self.samples.extend(chunk[..read].iter().copied());
+            }
+            while self.samples.len() > 32_768 {
+                self.samples.pop_front();
+            }
+        }
+
+        if self.status.state() == PlayState::Playing && !self.samples.is_empty() {
+            let samples = self.samples.make_contiguous();
+            self.spectrum
+                .update(samples, self.tap_rate, self.tap_channels);
+        } else {
+            self.spectrum.decay();
+        }
+
+        if self
+            .message
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(4))
+        {
+            self.message = None;
+        }
+
+        self.entry_frame = self.entry_frame.wrapping_add(1);
+
+        if self.last_save.elapsed() > Duration::from_secs(5) {
+            self.save_session();
+            self.last_save = Instant::now();
+        }
+    }
+
+    fn drain_audio(&mut self) {
+        while let Ok(event) = self.audio_events.try_recv() {
+            match event {
+                audio::Event::Ready => {}
+                audio::Event::Started { .. } => {}
+                audio::Event::Tap {
+                    samples,
+                    sample_rate,
+                    channels,
+                } => {
+                    self.tap = Some(samples);
+                    self.tap_rate = sample_rate;
+                    self.tap_channels = channels.max(1) as usize;
+                    self.samples.clear();
+                }
+                audio::Event::Finished => self.on_finished(),
+                audio::Event::Error(error) => self.set_message(error),
+            }
+        }
+    }
+
+    fn drain_scans(&mut self) {
+        while let Ok(event) = self.scan_events.try_recv() {
+            match event {
+                ScanEvent::Progress { seen, found } => {
+                    self.scan_progress = Some((seen, found));
+                }
+                ScanEvent::Done { tracks, errors } => {
+                    let count = tracks.len();
+                    self.library.add_scan(tracks);
+                    self.scanning = false;
+                    self.scan_progress = None;
+                    self.restore_queue_after_scan();
+                    self.refresh_view();
+                    if let Err(error) = self.library.save_cache(&self.paths.library_file()) {
+                        self.set_message(format!("saving library: {error}"));
+                    } else if errors > 0 {
+                        self.set_message(format!(
+                            "library: {count} tracks ({errors} files skipped)"
+                        ));
+                    } else {
+                        self.set_message(format!("library: {count} tracks"));
+                    }
+                }
+                ScanEvent::Failed(error) => {
+                    self.scanning = false;
+                    self.set_message(error);
+                }
+            }
+        }
+    }
+
+    fn drain_covers(&mut self) {
+        while let Ok(CoverEvent::Ready { track_id, image }) = self.cover_events.try_recv() {
+            if self.current.as_ref().is_some_and(|t| t.id == track_id) {
+                self.cover = Some(self.picker.new_resize_protocol(image));
+                self.cover_track = Some(track_id);
+            }
+        }
+    }
+
+    fn on_finished(&mut self) {
+        if self.repeat == RepeatMode::One {
+            if let Some(track) = self.current.clone() {
+                self.start_track(track, Duration::ZERO);
+            }
+            return;
+        }
+        self.next_track();
+    }
+
+    // ------------------------------------------------------------ playback
+
+    pub fn toggle_play(&mut self) {
+        match self.status.state() {
+            PlayState::Playing => self.audio.pause(),
+            PlayState::Paused => self.audio.resume(),
+            PlayState::Stopped => {
+                if let Some(track) = self.current.clone() {
+                    let start = self.pending_start.unwrap_or(Duration::ZERO);
+                    self.start_track(track, start);
+                } else if !self.queue.is_empty() {
+                    let index = self.queue_index.unwrap_or(0).min(self.queue.len() - 1);
+                    self.play_queue_index(index);
+                } else {
+                    self.play_selected_library();
+                }
+            }
+        }
+    }
+
+    pub fn start_track(&mut self, track: Track, start: Duration) {
+        self.audio.play(track.path.clone(), start);
+        self.pending_start = None;
+        self.current = Some(track.clone());
+
+        if self.cover_track != Some(track.id) {
+            self.cover = None;
+            self.cover_track = Some(track.id);
+            spawn_cover_load(
+                track.id,
+                track.path.clone(),
+                self.paths.covers_dir(),
+                self.cover_tx.clone(),
+            );
+        }
+    }
+
+    fn play_selected_library(&mut self) {
+        let Some(&library_index) = self.library_view.get(self.selected_library) else {
+            return;
+        };
+        let queue: Vec<Track> = self
+            .library_view
+            .iter()
+            .map(|&index| self.library.tracks()[index].clone())
+            .collect();
+        let track = queue[self.selected_library].clone();
+        self.queue = queue;
+        self.queue_index = Some(self.selected_library);
+        self.selected_queue = self.selected_library;
+        let _ = library_index;
+        self.start_track(track, Duration::ZERO);
+    }
+
+    fn play_queue_index(&mut self, index: usize) {
+        let Some(track) = self.queue.get(index).cloned() else {
+            return;
+        };
+        self.queue_index = Some(index);
+        self.selected_queue = index;
+        self.start_track(track, Duration::ZERO);
+    }
+
+    fn play_selected_playlist_track(&mut self) {
+        if self.playlist_tracks.is_empty() {
+            return;
+        }
+        let queue: Vec<Track> = self
+            .playlist_tracks
+            .iter()
+            .map(|(_, track)| track.clone())
+            .collect();
+        let index = self.selected_playlist_track.min(queue.len() - 1);
+        let track = queue[index].clone();
+        self.queue = queue;
+        self.queue_index = Some(index);
+        self.selected_queue = index;
+        self.start_track(track, Duration::ZERO);
+    }
+
+    pub fn next_track(&mut self) {
+        if self.queue.is_empty() {
+            return;
+        }
+        let current = self.queue_index.unwrap_or(0);
+        let next = if self.shuffle {
+            if self.queue.len() == 1 {
+                0
+            } else {
+                let mut pick = rand::rng().random_range(0..self.queue.len());
+                if pick == current {
+                    pick = (pick + 1) % self.queue.len();
+                }
+                pick
+            }
+        } else if current + 1 < self.queue.len() {
+            current + 1
+        } else if self.repeat == RepeatMode::All {
+            0
+        } else {
+            return;
+        };
+        self.play_queue_index(next);
+    }
+
+    pub fn previous_track(&mut self) {
+        if self.status.position() > Duration::from_secs(3) {
+            self.audio.seek(Duration::ZERO);
+            return;
+        }
+        let Some(current) = self.queue_index else {
+            self.audio.seek(Duration::ZERO);
+            return;
+        };
+        let previous = if current > 0 {
+            current - 1
+        } else if self.repeat == RepeatMode::All && !self.queue.is_empty() {
+            self.queue.len() - 1
+        } else {
+            self.audio.seek(Duration::ZERO);
+            return;
+        };
+        self.play_queue_index(previous);
+    }
+
+    pub fn seek_by(&mut self, delta: f64) {
+        let position = self.status.position();
+        let duration = self
+            .status
+            .duration()
+            .or_else(|| self.current.as_ref().map(|t| t.duration));
+        let target = position.as_secs_f64() + delta;
+        let target = target.max(0.0);
+        let target = duration
+            .map(|d| target.min((d.as_secs_f64() - 0.5).max(0.0)))
+            .unwrap_or(target);
+        self.audio.seek(Duration::from_secs_f64(target));
+    }
+
+    pub fn volume_by(&mut self, delta: f32) {
+        let volume = (self.status.volume() + delta).clamp(0.0, 1.5);
+        self.audio.set_volume(volume);
+        self.set_message(format!("volume {}%", (volume * 100.0).round() as i32));
+    }
+
+    pub fn cycle_repeat(&mut self) {
+        self.repeat = self.repeat.next();
+        self.set_message(format!("repeat: {}", self.repeat.label()));
+    }
+
+    pub fn toggle_shuffle(&mut self) {
+        self.shuffle = !self.shuffle;
+        self.set_message(format!(
+            "shuffle: {}",
+            if self.shuffle { "on" } else { "off" }
+        ));
+    }
+
+    // ------------------------------------------------------------ lifecycle
+
+    pub fn set_message(&mut self, message: impl Into<String>) {
+        let message: String = message.into();
+        self.message = Some((message, Instant::now()));
+    }
+
+    pub fn save_session(&self) {
+        let state = SessionState {
+            queue: self.queue.iter().map(|track| track.path.clone()).collect(),
+            current: self.current.as_ref().map(|track| track.path.clone()),
+            position_ms: if self.status.state() == PlayState::Stopped {
+                self.pending_start
+                    .unwrap_or_else(|| self.status.position())
+                    .as_millis() as u64
+            } else {
+                self.status.position().as_millis() as u64
+            },
+            volume: self.status.volume(),
+            shuffle: self.shuffle,
+            repeat: self.repeat,
+        };
+        let _ = state.save(&self.paths.state_file());
+    }
+
+    pub fn current_duration(&self) -> Duration {
+        self.status
+            .duration()
+            .or_else(|| self.current.as_ref().map(|track| track.duration))
+            .unwrap_or(Duration::ZERO)
+    }
+
+    pub fn current_position(&self) -> Duration {
+        // Before a restored session starts playing, show the saved position
+        // rather than zero.
+        if self.status.state() == PlayState::Stopped {
+            self.pending_start.unwrap_or_else(|| self.status.position())
+        } else {
+            self.status.position()
+        }
+    }
+
+    pub fn position_label(&self) -> String {
+        format!(
+            "{} / {}",
+            format::duration(self.current_position()),
+            if self.current_duration().is_zero() {
+                "--:--".into()
+            } else {
+                format::duration(self.current_duration())
+            }
+        )
+    }
+}

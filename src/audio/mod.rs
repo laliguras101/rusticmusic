@@ -20,7 +20,7 @@ pub use visual::Spectrum;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -59,7 +59,6 @@ pub struct Status {
     duration_ms: AtomicU64,
     state: AtomicU8,
     volume_bits: AtomicU32,
-    ready: AtomicBool,
 }
 
 impl Status {
@@ -69,7 +68,6 @@ impl Status {
             duration_ms: AtomicU64::new(u64::MAX),
             state: AtomicU8::new(PlayState::Stopped.to_u8()),
             volume_bits: AtomicU32::new(volume.to_bits()),
-            ready: AtomicBool::new(false),
         }
     }
 
@@ -90,10 +88,6 @@ impl Status {
 
     pub fn volume(&self) -> f32 {
         f32::from_bits(self.volume_bits.load(Ordering::Relaxed))
-    }
-
-    pub fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Relaxed)
     }
 
     fn set_position(&self, position: Duration) {
@@ -123,7 +117,6 @@ pub enum Command {
     Play { path: PathBuf, start: Duration },
     Pause,
     Resume,
-    Stop,
     Seek(Duration),
     SetVolume(f32),
     Shutdown,
@@ -138,13 +131,13 @@ pub enum Event {
         path: PathBuf,
         duration: Option<Duration>,
     },
-    StateChanged(PlayState),
     /// The current track reached its natural end.
     Finished,
     /// A fresh ring of decoded samples, for the visualizer.
     Tap {
         samples: HeapCons<f32>,
         sample_rate: u32,
+        channels: u16,
     },
     Error(String),
 }
@@ -194,10 +187,6 @@ impl Audio {
 
     pub fn resume(&self) {
         self.send(Command::Resume);
-    }
-
-    pub fn stop(&self) {
-        self.send(Command::Stop);
     }
 
     pub fn seek(&self, position: Duration) {

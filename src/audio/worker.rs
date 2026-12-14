@@ -16,6 +16,7 @@ const TAP_CAPACITY: usize = 16_384;
 struct Tap {
     consumer: HeapCons<f32>,
     sample_rate: u32,
+    channels: u16,
 }
 
 struct Loaded {
@@ -28,19 +29,19 @@ pub fn run(
     status: Arc<Status>,
     initial_volume: f32,
 ) {
-    let device = match DeviceSinkBuilder::open_default_sink() {
+    let mut device = match DeviceSinkBuilder::open_default_sink() {
         Ok(device) => device,
         Err(error) => {
             let _ = events.send(Event::Error(format!("opening audio device: {error}")));
             return;
         }
     };
+    // We keep the sink alive for the whole session and stop it cleanly, so
+    // the drop warning would only ever scribble over the TUI.
+    device.log_on_drop(false);
     let player = Player::connect_new(device.mixer());
     player.set_volume(initial_volume);
     status.set_volume(initial_volume);
-    status
-        .ready
-        .store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = events.send(Event::Ready);
 
     let mut loaded: Option<Loaded> = None;
@@ -62,6 +63,7 @@ pub fn run(
                         let _ = events.send(Event::Tap {
                             samples: tap.consumer,
                             sample_rate: tap.sample_rate,
+                            channels: tap.channels,
                         });
                         status.set_duration(duration);
                         status.set_state(PlayState::Playing);
@@ -83,24 +85,13 @@ pub fn run(
                 if loaded.is_some() {
                     player.pause();
                     status.set_state(PlayState::Paused);
-                    let _ = events.send(Event::StateChanged(PlayState::Paused));
                 }
             }
             Ok(Command::Resume) => {
                 if loaded.is_some() {
                     player.play();
                     status.set_state(PlayState::Playing);
-                    let _ = events.send(Event::StateChanged(PlayState::Playing));
                 }
-            }
-            Ok(Command::Stop) => {
-                player.stop();
-                loaded = None;
-                finished = true;
-                status.set_state(PlayState::Stopped);
-                status.set_position(Duration::ZERO);
-                status.set_duration(None);
-                let _ = events.send(Event::StateChanged(PlayState::Stopped));
             }
             Ok(Command::Seek(position)) => {
                 if let Some(current) = &loaded {
@@ -139,9 +130,6 @@ pub fn run(
 
     player.stop();
     status.set_state(PlayState::Stopped);
-    status
-        .ready
-        .store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Decodes path and starts it, returning duration and the tap consumer.
@@ -156,16 +144,17 @@ fn load(
         Decoder::try_from(file).map_err(|error| format!("{}: {error}", path.display()))?;
     let duration = decoder.total_duration();
     let sample_rate = decoder.sample_rate().get();
+    let channels = decoder.channels().get();
 
     let (producer, consumer) = HeapRb::<f32>::new(TAP_CAPACITY).split();
     let source = TapSource::new(decoder, producer);
     player.append(source);
     player.play();
 
-    if start > Duration::ZERO {
-        if let Err(error) = player.try_seek(start) {
-            let _ = events.send(Event::Error(format!("seeking: {error}")));
-        }
+    if start > Duration::ZERO
+        && let Err(error) = player.try_seek(start)
+    {
+        let _ = events.send(Event::Error(format!("seeking: {error}")));
     }
 
     Ok((
@@ -173,6 +162,7 @@ fn load(
         Tap {
             consumer,
             sample_rate,
+            channels,
         },
     ))
 }

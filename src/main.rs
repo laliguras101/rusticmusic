@@ -1,3 +1,4 @@
+mod app;
 mod audio;
 mod cli;
 mod config;
@@ -5,6 +6,7 @@ mod format;
 mod library;
 mod playlist;
 mod state;
+mod ui;
 
 use std::path::Path;
 use std::sync::mpsc;
@@ -12,9 +14,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::bail;
 use clap::Parser;
+use crossterm::event::{self, Event as CrosstermEvent, KeyEventKind};
+use ratatui_image::picker::Picker;
 
 use crate::audio::{Event, PlayState};
 use crate::config::Paths;
+
+const TICK: Duration = Duration::from_millis(33);
 
 fn main() -> anyhow::Result<()> {
     let cli = cli::Cli::parse();
@@ -23,19 +29,61 @@ fn main() -> anyhow::Result<()> {
         return check_audio(file, cli.seconds);
     }
 
+    run_tui(&cli)
+}
+
+fn run_tui(cli: &cli::Cli) -> anyhow::Result<()> {
     let paths = Paths::discover();
     let config = config::Config::load(&paths)?;
-    let dirs = if cli.music_dirs.is_empty() {
+    let music_dirs = if cli.music_dirs.is_empty() {
         config.music_dirs.clone()
     } else {
         cli.music_dirs()
     };
 
-    println!("rusticmusic {}", env!("CARGO_PKG_VERSION"));
-    println!("music folders: {:?}", dirs);
-    println!("config:        {}", paths.config_file.display());
-    println!("the player UI is wired up in the next step");
+    let mut terminal = ratatui::init();
+    // Restore the terminal even if a later step returns an error.
+    let _guard = TerminalGuard;
+
+    // Must happen before the event loop reads from stdin.
+    let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+    let mut app = app::App::new(paths, config, music_dirs, picker);
+
+    loop {
+        terminal.draw(|frame| ui::render(frame, &mut app))?;
+
+        if event::poll(TICK)? {
+            match event::read()? {
+                CrosstermEvent::Key(key)
+                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                {
+                    // The key map lands with the input commit; q is enough to
+                    // leave the loop until then.
+                    if key.code == crossterm::event::KeyCode::Char('q') {
+                        app.should_quit = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        app.tick();
+
+        if app.should_quit {
+            break;
+        }
+    }
+
+    app.save_session();
     Ok(())
+}
+
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        ratatui::restore();
+    }
 }
 
 /// Headless playback check: plays a file and reports position/duration.

@@ -44,10 +44,6 @@ impl Spectrum {
         &self.bars
     }
 
-    pub fn bar_count(&self) -> usize {
-        self.bars.len()
-    }
-
     /// Folds down to the last FFT_SIZE mono samples and updates the bars.
     ///
     /// `samples` is played-back audio (interleaved), which is why channels are
