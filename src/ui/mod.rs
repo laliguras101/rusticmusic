@@ -12,7 +12,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState};
+use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table, TableState};
 
 pub fn render(frame: &mut Frame, app: &mut App) {
     let theme = Theme::for_name(app.config.theme);
@@ -30,6 +30,10 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         Screen::NowPlaying => now_playing::render(frame, chunks[1], app, &theme),
     }
     render_footer(frame, chunks[2], app, &theme);
+
+    if app.help_open {
+        render_help(frame, area, app, &theme);
+    }
 }
 
 // ---------------------------------------------------------------- header
@@ -610,4 +614,79 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         ))
     };
     frame.render_widget(Paragraph::new(line), rows[1]);
+}
+
+// ------------------------------------------------------------------ help
+
+fn render_help(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    let width = area.width.saturating_sub(4).clamp(20, 68);
+    let height = 22.min(area.height.saturating_sub(2));
+    let popup = centered(area, width, height);
+    frame.render_widget(Clear, popup);
+
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(theme.accent))
+        .title(Line::from(Span::styled(" keys ", theme.bold_accent())))
+        .style(Style::new().bg(theme.bg).fg(theme.fg));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let binds = [
+        ("space", "play / pause"),
+        ("enter", "play selected / open"),
+        ("j k ↑ ↓", "move selection"),
+        ("g G", "jump to top / bottom"),
+        ("← →", "seek -5s / +5s"),
+        ("+ -", "volume up / down"),
+        ("n p", "next / previous track"),
+        ("s r", "shuffle / repeat"),
+        ("a A", "queue selection / everything"),
+        ("d", "remove from queue or playlist"),
+        ("/", "search the library"),
+        ("tab", "switch library / queue / playlists"),
+        ("v", "now playing + visualizer"),
+        ("N", "new playlist from queue"),
+        ("P", "add selection to playlist"),
+        ("i e", "import m3u / export playlist"),
+        ("?", "close this help"),
+        ("q", "quit"),
+    ];
+    let mut lines: Vec<Line> = binds
+        .iter()
+        .map(|(key, description)| {
+            Line::from(vec![
+                Span::styled(format!(" {key:<10}"), theme.accent()),
+                Span::styled((*description).to_string(), theme.text()),
+            ])
+        })
+        .collect();
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        format!(
+            " music: {}",
+            if app.music_dirs.is_empty() {
+                "(set music_dirs in config.toml)".to_string()
+            } else {
+                app.music_dirs
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        ),
+        theme.dimmed(),
+    ));
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    )
 }

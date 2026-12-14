@@ -24,25 +24,45 @@ cargo run --release
 
 | Key | Action |
 | --- | --- |
-| `space` | play / pause |
-| `enter` | play selected track |
+| `space` | play / pause (resumes a restored session) |
+| `enter` | play selected track / open playlist |
 | `j` / `k`, `↑` / `↓` | move selection |
 | `g` / `G` | jump to top / bottom |
 | `←` / `→` | seek -5s / +5s |
 | `+` / `-` | volume up / down |
+| `n` / `p` | next / previous track |
 | `s` | toggle shuffle |
 | `r` | cycle repeat off / all / one |
 | `a` | enqueue selected track |
 | `A` | enqueue every track in view |
-| `d` | remove selected track from queue |
+| `d` | remove from queue or playlist |
 | `/` | search the library |
-| `tab` | next pane |
+| `tab` / `shift+tab` | next / previous pane |
 | `v` | now-playing / visualizer screen |
-| `n` | new playlist from the queue |
+| `N` | new playlist from the queue |
 | `P` | add selection to the selected playlist |
 | `i` / `e` | import M3U / export selected playlist |
+| `esc` | close playlist, clear search, leave now-playing |
 | `?` | help |
 | `q` | quit |
+
+## Configuration
+
+On first run the config is written to the platform config directory
+(`~/.config/rusticmusic/config.toml` on Linux):
+
+```toml
+music_dirs = ["/home/you/Music"]
+theme = "midnight"   # or "ember"
+resume = true
+visualizer_bars = 56
+volume_step = 0.05
+```
+
+The parsed library, playlists and session state live under the data directory
+(`~/.local/share/rusticmusic`), and extracted cover art is cached under the
+cache directory. Both caches can be deleted safely; they are rebuilt on the
+next launch.
 
 ## Why these choices
 

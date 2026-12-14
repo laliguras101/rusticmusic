@@ -15,19 +15,14 @@ pub fn duration(d: Duration) -> String {
 
 /// Shortens `text` to at most `width`, ending it with an ellipsis when cut.
 pub fn ellipsize(text: &str, width: usize) -> String {
-    let mut out = String::new();
-    let mut used = 0;
-    for ch in text.chars() {
-        if used + 1 > width {
-            // We need room for the ellipsis, so drop the last character if
-            // the text does not fit exactly.
-            out.pop();
-            out.push('…');
-            return out;
-        }
-        out.push(ch);
-        used += 1;
+    if width == 0 {
+        return String::new();
     }
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(width - 1).collect();
+    out.push('…');
     out
 }
 

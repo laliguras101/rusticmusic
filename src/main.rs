@@ -16,6 +16,7 @@ use anyhow::bail;
 use clap::Parser;
 use crossterm::event::{self, Event as CrosstermEvent, KeyEventKind};
 use ratatui_image::picker::Picker;
+use ratatui_image::picker::cap_parser::QueryStdioOptions;
 
 use crate::audio::{Event, PlayState};
 use crate::config::Paths;
@@ -45,8 +46,14 @@ fn run_tui(cli: &cli::Cli) -> anyhow::Result<()> {
     // Restore the terminal even if a later step returns an error.
     let _guard = TerminalGuard;
 
-    // Must happen before the event loop reads from stdin.
-    let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+    // Must happen before the event loop reads from stdin. Terminals that do
+    // not answer the capability query make this wait for the timeout, so keep
+    // it short: the half-block fallback still draws album art.
+    let picker = Picker::from_query_stdio_with_options(QueryStdioOptions {
+        timeout_ms: 600,
+        ..Default::default()
+    })
+    .unwrap_or_else(|_| Picker::halfblocks());
     let mut app = app::App::new(paths, config, music_dirs, picker);
 
     loop {
